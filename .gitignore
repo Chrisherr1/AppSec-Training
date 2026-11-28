@@ -1,0 +1,12 @@
+# Generated practice data, your written answers, progress and personal notes.
+# Rebuild the data any time with: python3 appsec_drills.py reset-data
+appsec_drills_workspace/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS
+.DS_Store

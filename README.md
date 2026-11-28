@@ -4,6 +4,8 @@ Offline practice for application security scripting and code review. One file, n
 install: [appsec_drills.py](appsec_drills.py) generates its own practice data, runs
 your answers for real, and tracks your progress.
 
+![Alt text](./intro.png)
+
 ```bash
 python3 appsec_drills.py
 ```
