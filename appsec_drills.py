@@ -19,9 +19,11 @@ Or use commands directly:
     python3 appsec_drills.py reset-data    rebuild the practice data files
     python3 appsec_drills.py selftest      prove every answer and fix works on this machine
 
-Drills 1 to 23 build scripts. Drills 24 to 54 are secure code review: spot the
+Drills 1 to 23 build scripts. Drills 24 to 61 are secure code review: spot the
 bug, name it, watch it get exploited, fill in the fix, then prove the fix works.
-24 to 34 are Python and Bash, 35 to 44 are Java, 45 to 54 are JavaScript (Node).
+24 to 34 are Python and Bash, 35 to 44 are Java, 45 to 54 are JavaScript (Node),
+and 55 to 61 cover mass assignment, insecure randomness, JWT and argon2 password
+hashing in Python and Node.
 
 Works with the Python 3.8+ and bash 3.2 that ship with macOS. jq is only needed
 for drill 17, a JDK (javac) for the Java drills, and Node.js for the JavaScript
@@ -827,6 +829,7 @@ LEVELS = {
     7: "Secure code review (Python and Bash)",
     8: "Secure code review (Java)",
     9: "Secure code review (JavaScript, Node)",
+    10: "More code review: mass assignment, randomness, JWT, argon2",
 }
 
 DRILLS = [
@@ -4027,7 +4030,605 @@ expect(isAllowed("not a url") === false, "garbage input is rejected instead of c
     ),
 ]
 
-for _level, _lang, _group in ((7, "python", REVIEWS), (8, "java", JAVA_REVIEWS), (9, "javascript", JS_REVIEWS)):
+# ----------------------------------------------------------------------------
+# More code review in Python and Node (drills 55 to 61)
+# ----------------------------------------------------------------------------
+
+PY_JWT_SETUP = r'''import base64 as _b64
+import hashlib as _hl
+import hmac as _hm
+import json as _js
+import time as _tm
+
+SECRET = b"practice-jwt-secret"
+
+
+def _enc(obj):
+    return _b64.urlsafe_b64encode(_js.dumps(obj).encode()).rstrip(b"=").decode()
+
+
+def make_token(claims, alg="HS256", secret=SECRET):
+    head = _enc({"alg": alg, "typ": "JWT"})
+    body = _enc(claims)
+    if alg == "none":
+        return head + "." + body + "."
+    sig = _hm.new(secret, (head + "." + body).encode(), _hl.sha256).digest()
+    return head + "." + body + "." + _b64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+'''
+
+# A small stand in for the jsonwebtoken package, with the same sign, decode and verify calls.
+JS_FAKE_JWT = r'''const jwt = (() => {
+  class JsonWebTokenError extends Error {}
+  const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  const dec = (part) => JSON.parse(Buffer.from(part, "base64url").toString());
+  const mac = (data, secret) => require("crypto").createHmac("sha256", secret).update(data).digest("base64url");
+  return {
+    JsonWebTokenError,
+    sign(payload, secret, opts = {}) {
+      const alg = opts.algorithm || "HS256";
+      const body = Object.assign({ iat: Math.floor(Date.now() / 1000) }, payload);
+      if (opts.expiresIn) body.exp = body.iat + opts.expiresIn;
+      const data = enc({ alg: alg, typ: "JWT" }) + "." + enc(body);
+      return alg === "none" ? data + "." : data + "." + mac(data, secret);
+    },
+    decode(token) {
+      try {
+        return dec(String(token).split(".")[1]);
+      } catch (e) {
+        return null;
+      }
+    },
+    verify(token, secret, options = {}) {
+      const parts = String(token).split(".");
+      if (parts.length !== 3) throw new JsonWebTokenError("jwt malformed");
+      if (!secret) throw new JsonWebTokenError("secret or public key must be provided");
+      const header = dec(parts[0]);
+      const allowed = options.algorithms || ["HS256"];
+      if (!allowed.includes(header.alg) || header.alg !== "HS256") throw new JsonWebTokenError("invalid algorithm");
+      if (mac(parts[0] + "." + parts[1], secret) !== parts[2]) throw new JsonWebTokenError("invalid signature");
+      const payload = dec(parts[1]);
+      if (payload.exp !== undefined && Date.now() / 1000 >= payload.exp) throw new JsonWebTokenError("jwt expired");
+      return payload;
+    },
+  };
+})();
+process.env.JWT_SECRET = "practice-jwt-secret";
+const bearer = (token) => ({ headers: { authorization: "Bearer " + token } });
+'''
+
+PY_USERS = r'''USERS = {
+    "alice": {"name": "Alice", "email": "alice@corp.example", "role": "user"},
+}
+
+'''
+
+JS_USERS = r'''const USERS = {
+  alice: { name: "Alice", email: "alice@corp.example", role: "user" },
+};
+
+'''
+
+# A small stand in for the argon2 npm package, with the same hash and verify calls.
+# It uses Node's built in scrypt underneath so nothing needs installing.
+JS_FAKE_ARGON2 = r'''const argon2 = (() => {
+  const crypto = require("crypto");
+  const NAMES = ["argon2d", "argon2i", "argon2id"];
+  const PHC = /^\$(argon2id|argon2i|argon2d)\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$([A-Za-z0-9+/]+)\$([A-Za-z0-9+/]+)$/;
+  const b64 = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const derive = (plain, salt, name, m, t, p) =>
+    crypto.scryptSync(String(plain), Buffer.concat([salt, Buffer.from(`${name}:${m}:${t}:${p}`)]), 32, { N: 4096 });
+  return {
+    argon2d: 0,
+    argon2i: 1,
+    argon2id: 2,
+    async hash(plain, options = {}) {
+      if (typeof plain !== "string" && !Buffer.isBuffer(plain)) {
+        throw new TypeError("argon2.hash expects the password as a string");
+      }
+      const type = options.type === undefined ? 2 : options.type;
+      if (NAMES[type] === undefined) throw new TypeError("unknown argon2 type: " + JSON.stringify(options.type));
+      const m = options.memoryCost || 65536;
+      const t = options.timeCost || 3;
+      const p = options.parallelism || 4;
+      const salt = crypto.randomBytes(16);
+      const out = derive(plain, salt, NAMES[type], m, t, p);
+      return `$${NAMES[type]}$v=19$m=${m},t=${t},p=${p}$${b64(salt)}$${b64(out)}`;
+    },
+    async verify(digest, plain) {
+      const parts = PHC.exec(String(digest));
+      if (!parts) {
+        throw new TypeError("argon2.verify expects the stored hash first, then the password: verify(digest, plain)");
+      }
+      const salt = Buffer.from(parts[5], "base64");
+      const want = Buffer.from(parts[6], "base64");
+      const got = derive(plain, salt, parts[1], parts[2], parts[3], parts[4]);
+      return got.length === want.length && crypto.timingSafeEqual(got, want);
+    },
+  };
+})();
+'''
+
+EXTRA_REVIEWS = [
+    dict(
+        id=55, slug="py_mass_assignment", lang="python", title="Mass assignment (Python)", cwe="CWE-915",
+        name="Mass assignment",
+        context="PATCH /api/profile lets a logged in user update their profile. body is the parsed JSON of the request. The profile form only shows name and email.",
+        code=PY_USERS + r'''
+
+def update_profile(username, body):
+    user = USERS[username]
+    for key, value in body.items():
+        user[key] = value
+    return user
+''',
+        lines=[9, 8],
+        spot_hint="The form only has name and email. Which line decides what the request is allowed to change?",
+        names=["mass assign", "mass-assign", "over-post", "overpost", "autobind", "auto-bind", "cwe-915", "915", "privilege escalation", "parameter tampering", "bopla", "property level"],
+        explain="The loop copies every key from the request body onto the user record, including fields the user should never control, like role. The form only shows name and email, but attackers do not use your form; they send their own JSON with whatever keys they like.",
+        attack="The attacker sends their own PATCH request with one extra field. Here is your function running for real:",
+        demo=r'''print("update_profile('alice', {'name': 'Alice Park'}) returns " + repr(update_profile("alice", {"name": "Alice Park"})))
+print("update_profile('alice', {'name': 'Alice Park', 'role': 'admin'}) returns " + repr(update_profile("alice", {"name": "Alice Park", "role": "admin"})))
+print("alice just made herself an admin.")
+''',
+        fix=PY_USERS + r'''EDITABLE_FIELDS = {"name", "email"}
+
+
+def update_profile(username, body):
+    unexpected = «set(body) - EDITABLE_FIELDS»
+    if unexpected:
+        raise ValueError(f"fields not allowed: {sorted(unexpected)}")
+    USERS[username].«update»(body)
+    return USERS[username]
+''',
+        blanks=[
+            B("Find the keys in body that are NOT in EDITABLE_FIELDS. (set math)",
+              "`set(body)` returns a set of the body's keys, and `-` is set difference, so `set(body) - EDITABLE_FIELDS` returns the keys the client is not allowed to send. An allowlist like this stays safe when someone adds a new sensitive column later; a blocklist of 'role' does not.",
+              hint="Turn body into a set of its keys, then subtract the allowed set.",
+              alts=["body.keys() - EDITABLE_FIELDS"],
+              wrong={'set(body) & {"role"}': "That is a blocklist: it stops role, but not is_admin, balance, or the next sensitive field someone adds. Subtract the allowlist instead."}),
+            B("Which dict method merges body into the user record?",
+              "`USERS[username].update(body)` copies every key and value from body in place and returns None. It is safe here only because the check above already rejected anything off the allowlist, and nothing is half applied when a request is rejected.",
+              hint="The dict method whose name means update."),
+        ],
+        harness=r'''u = update_profile("alice", {"name": "Alice Park", "email": "apark@corp.example"})
+expect(u["name"] == "Alice Park" and u["email"] == "apark@corp.example", "name and email still update", "a normal update should change name and email, got %r" % (u,))
+expect(raises(lambda: update_profile("alice", {"role": "admin"}), ValueError) and USERS["alice"]["role"] == "user", "a role field is rejected and alice stays a user", "role could be changed to " + str(USERS["alice"]["role"]))
+expect(raises(lambda: update_profile("alice", {"name": "X", "is_admin": True}), ValueError) and USERS["alice"]["name"] == "Alice Park" and "is_admin" not in USERS["alice"], "any field off the list is rejected, and nothing is half applied", "is_admin got through, or the name changed anyway")
+''',
+        note="OWASP's API Security Top 10 calls this broken object property level authorization (API3). In code review, look for request bodies passed straight into models: Django ModelForm with fields = '__all__', DRF serializers without read_only_fields, SQLAlchemy objects updated with setattr in a loop, Pydantic models that include role. The fix is always an explicit allowlist per endpoint, and admins changing roles get their own endpoint with its own authorization check.",
+    ),
+    dict(
+        id=56, slug="js_mass_assignment", lang="javascript", title="Mass assignment (Node)", cwe="CWE-915",
+        name="Mass assignment",
+        context="PATCH /api/profile lets a logged in user update their profile. req.user comes from the session; req.body is the parsed JSON. The profile form only shows name and email.",
+        code=JS_USERS + r'''function updateProfile(req) {
+  const user = USERS[req.user.id];
+  Object.assign(user, req.body);
+  return user;
+}
+''',
+        lines=[7],
+        spot_hint="The form only has name and email. Which line decides what the request is allowed to change?",
+        names=["mass assign", "mass-assign", "over-post", "overpost", "autobind", "auto-bind", "cwe-915", "915", "privilege escalation", "parameter tampering", "bopla", "property level"],
+        explain="Object.assign copies every key from the request body onto the user, including fields the user should never control, like role. The form only shows name and email, but attackers send their own JSON with whatever keys they like.",
+        attack="The attacker sends their own PATCH request with one extra field. Here is your function running for real:",
+        setup=r'''const asAlice = (body) => ({ user: { id: "alice" }, body: body });
+''',
+        demo=r'''console.log("updateProfile with {name: 'Alice Park'} returns " + JSON.stringify(updateProfile(asAlice({ name: "Alice Park" }))));
+console.log("updateProfile with {name: 'Alice Park', role: 'admin'} returns " + JSON.stringify(updateProfile(asAlice({ name: "Alice Park", role: "admin" }))));
+console.log("alice just made herself an admin.");
+''',
+        fix=JS_USERS + r'''const EDITABLE_FIELDS = ["name", "email"];
+
+function updateProfile(req) {
+  const user = USERS[req.user.id];
+  for (const field of «EDITABLE_FIELDS») {
+    if (typeof req.body[field] === «"string"») {
+      user[field] = req.body[field];
+    }
+  }
+  return user;
+}
+''',
+        blanks=[
+            B("Loop over the fields YOU allow, not the fields the attacker sent. What goes here?",
+              "Looping over `EDITABLE_FIELDS` means the attacker's extra keys are never even looked at. Whatever they add, role, isAdmin or __proto__, simply has no slot to land in.",
+              hint="The array declared just above the function.",
+              wrong={"Object.keys(req.body)": "That loops over whatever the attacker sent, which is the bug all over again. Loop over your own list."}),
+            B("Only accept the value if it is a plain string. What does typeof return for a string?",
+              "`typeof x === \"string\"` rejects objects, arrays and numbers. Without it an attacker can send {\"email\": {\"$ne\": null}} and store an object, which can turn into NoSQL injection later when that field is used in a MongoDB query.",
+              hint="typeof returns the type's name as a lowercase string.",
+              wrong={'"object"': "That would accept only objects, the exact thing you want to keep out. Name and email should be strings."}),
+        ],
+        harness=r'''let u = updateProfile(asAlice({ name: "Alice Park", email: "apark@corp.example" }));
+expect(u.name === "Alice Park" && u.email === "apark@corp.example", "name and email still update", "a normal update should change name and email, got " + JSON.stringify(u));
+updateProfile(asAlice({ role: "admin" }));
+expect(USERS.alice.role === "user", "a role field in the body is ignored", "role was changed to " + USERS.alice.role);
+updateProfile(asAlice({ name: "Al", isAdmin: true }));
+expect(USERS.alice.name === "Al" && USERS.alice.isAdmin === undefined, "fields off the list are ignored while listed ones still apply", "isAdmin got through, or name did not update: " + JSON.stringify(USERS.alice));
+updateProfile(asAlice({ email: { $ne: null } }));
+expect(typeof USERS.alice.email === "string", "an object smuggled in as the email is ignored", "email is now " + JSON.stringify(USERS.alice.email));
+''',
+        forbid=["Object.assign(user, req.body)", "...req.body"],
+        note="OWASP's API Security Top 10 calls this broken object property level authorization (API3). In Node code review, look for req.body passed straight into storage: Object.assign or spread into a model, Mongoose new User(req.body) or findByIdAndUpdate(id, req.body), Sequelize update(req.body) without a fields option. The fix is an explicit allowlist per endpoint, ideally a schema validator like zod or joi that strips or rejects unknown keys.",
+    ),
+    dict(
+        id=57, slug="py_insecure_randomness", lang="python", title="Predictable one time codes (Python)", cwe="CWE-330",
+        name="Insecure randomness",
+        context="Login sends a six digit one time code by text message. make_otp() generates it.",
+        code=r'''import random
+import time
+
+
+def make_otp():
+    random.seed(int(time.time()))
+    return f"{random.randint(0, 999999):06d}"
+''',
+        lines=[6, 7],
+        spot_hint="What is the generator seeded with, and could an attacker know it?",
+        spot_note="Line 6 is the killer: it seeds the generator with the current second. Line 7 also uses the random module, which is predictable even without that seed.",
+        names=["random", "predictable", "insecure random", "weak random", "seed", "guessable", "cwe-330", "330", "cwe-338", "338", "cwe-337", "337", "entropy", "prng"],
+        explain="The random module is a predictable generator to begin with, and seeding it with the current time makes it fully predictable: anyone who knows roughly when the code was sent can run the same two lines for each second in that window and get the same code. Two users who ask in the same second even get the same code.",
+        attack="The attacker triggers a login for the victim's account. They never see the text message, but they know roughly when it was sent. Here is your function running for real:",
+        demo=r'''import random as _r
+import time as _t
+code = make_otp()
+print("The server texts the victim the code " + code + ".")
+now = int(_t.time())
+for guess, t in enumerate(range(now - 30, now + 1), start=1):
+    _r.seed(t)
+    if f"{_r.randint(0, 999999):06d}" == code:
+        print("Trying one seed per second for the last 30 seconds, the attacker matched it on guess " + str(guess) + " of 31.")
+        break
+print("Two users asking in the same second get " + make_otp() + " and " + make_otp() + ".")
+''',
+        fix=r'''import secrets
+
+
+def make_otp():
+    return f"{«secrets.randbelow(1000000)»:«06d»}"
+''',
+        blanks=[
+            B("Generate a secure random int from 0 to 999999.",
+              "`secrets.randbelow(n)` returns a secure random int from 0 to n minus 1, so randbelow(1000000) covers 000000 to 999999. The secrets module reads from the operating system's secure source, and there is nothing to seed, which is the point.",
+              hint="A secrets function that picks a number below a limit.",
+              alts=["secrets.randbelow(10**6)", "secrets.randbelow(1_000_000)", "secrets.SystemRandom().randint(0, 999999)"],
+              wrong={"random.randint(0, 999999)": "That is still the predictable random module. Use the secrets module."}),
+            B("Format the int as exactly six digits, zero padded. (the part after the colon)",
+              "`:06d` means a decimal int, padded with zeros to 6 characters, so 4821 becomes 004821. Without it, about one code in ten would be shorter than six digits, which breaks forms that expect six and quietly shrinks the space an attacker has to guess.",
+              hint="0 for zero padding, 6 for the width, d for decimal.",
+              alts=["06"]),
+        ],
+        harness=r'''codes = [make_otp() for _ in range(2000)]
+bad = [c for c in codes if len(c) != 6 or not c.isdigit()]
+expect(not bad, "every code is exactly six digits", "some codes are not six digits, like " + repr(bad[:3]))
+expect(len(set(codes[:50])) > 45, "codes made in the same second are all different", "codes made in the same second repeat")
+import random as _r
+import time as _t
+code = make_otp()
+now = int(_t.time())
+guessed = False
+for t in range(now - 30, now + 1):
+    _r.seed(t)
+    if f"{_r.randint(0, 999999):06d}" == code:
+        guessed = True
+expect(not guessed, "replaying recent time seeds no longer reproduces the code", "the code could be rebuilt by seeding random with the time")
+''',
+        forbid=["import random", "random.seed"],
+        note="A six digit code only has a million possibilities, so randomness is just the start. A full answer adds: expire the code after a few minutes, allow only a handful of attempts before locking or slowing down, make each code single use, invalidate old codes when a new one is sent, and compare with hmac.compare_digest. Rate limit the send endpoint too, or attackers can spam texts at your cost (SMS pumping).",
+    ),
+    dict(
+        id=58, slug="js_insecure_randomness", lang="javascript", title="Guessable reset tokens (Node)", cwe="CWE-330",
+        name="Insecure randomness (a predictable token)",
+        context="Forgot password emails the user a link with a reset token: /reset?token=... Whoever has the token can set a new password.",
+        code=r'''function makeResetToken(userId) {
+  return Buffer.from(userId + ":" + Date.now()).toString("base64");
+}
+''',
+        lines=[2],
+        spot_hint="What is actually inside the token? Is base64 a secret?",
+        names=["random", "predictable", "insecure random", "weak random", "guessable", "timestamp", "encoding", "base64", "cwe-330", "330", "cwe-338", "338", "cwe-340", "340", "entropy"],
+        explain="Base64 is an encoding, not encryption and not randomness: anyone can decode it. The token is just the user ID and the time in milliseconds, so an attacker who knows roughly when a reset was requested can rebuild it with a few thousand guesses, and then reset the victim's password.",
+        attack="The attacker resets their own account first to learn the format, then requests a reset for user 1002. Here is your function running for real:",
+        demo=r'''const mine = makeResetToken(1001);
+console.log("The attacker's own token: " + mine);
+console.log("Base64 decoding it gives: " + Buffer.from(mine, "base64").toString());
+const victim = makeResetToken(1002);
+const now = Date.now();
+let guesses = 0;
+for (let ms = now - 5000; ms <= now; ms++) {
+  guesses++;
+  if (Buffer.from("1002:" + ms).toString("base64") === victim) {
+    console.log("Guessing timestamps from the last 5 seconds, they rebuilt user 1002's token after " + guesses + " guesses: " + victim);
+    break;
+  }
+}
+''',
+        fix=r'''const crypto = require("crypto");
+
+function makeResetToken(userId) {
+  return crypto.«randomBytes(32)».toString(«"base64url"»);
+}
+''',
+        blanks=[
+            B("Generate 32 secure random bytes.",
+              "`crypto.randomBytes(32)` returns a Buffer of 32 bytes from the operating system's secure source. The token no longer contains anything about the user or the time; the server keeps a record of which token belongs to which user (ideally storing a hash of it) with an expiry.",
+              hint="random, then Bytes, with the size."),
+            B("Which encoding makes the token safe to put in a URL?",
+              "`\"base64url\"` uses - and _ instead of + and /, and drops the = padding, so the token survives being pasted into a link. Plain base64 characters get mangled in URLs, which turns into confusing 'invalid token' bugs.",
+              hint="base64, made safe for URLs.",
+              wrong={'"base64"': "Plain base64 can contain + / and =, which get mangled in a URL. Use the URL safe variant."}),
+        ],
+        harness=r'''const seen = new Set();
+for (let i = 0; i < 200; i++) seen.add(makeResetToken(8812));
+expect(seen.size === 200, "every token is different, even for the same user in the same millisecond", "tokens repeated: " + seen.size + " unique out of 200");
+const t = makeResetToken(8812);
+expect(t.length >= 32, "tokens are long enough to resist guessing", "the token is too short: " + t);
+expect(/^[A-Za-z0-9_-]+$/.test(t), "tokens are URL safe", "the token has characters like + / or = that break in a link: " + t);
+expect(!Buffer.from(t, "base64").toString("latin1").includes("8812:"), "the token no longer carries the user ID", "the token still decodes to the user ID");
+const now = Date.now();
+let rebuilt = false;
+for (let ms = now - 2000; ms <= now; ms++) {
+  if (Buffer.from("8812:" + ms).toString("base64") === t) rebuilt = true;
+}
+expect(!rebuilt, "rebuilding it from the user ID and recent timestamps no longer works", "the token could be rebuilt from the user ID and the time");
+''',
+        forbid=["Math.random", "Date.now"],
+        note="Say the general rule: a token is only as strong as what an attacker cannot know. Encoding (base64, hex), hashing guessable input (md5 of email plus time), and Math.random all fail that test; crypto.randomBytes passes. Then round out the reset flow: expire tokens within an hour, make them single use, store only a hash, and send the same 'if that account exists, we sent an email' response either way so the form cannot be used to discover accounts.",
+    ),
+    dict(
+        id=59, slug="py_jwt_alg_none", lang="python", title="JWT alg none (Python)", cwe="CWE-347",
+        name="Broken JWT verification (alg none)",
+        context="An API authenticates requests with a JWT in the Authorization header. verify_token() checks the token and returns its claims, like {'sub': 'alice', 'role': 'user'}. The app trusts whatever claims it returns.",
+        code=r'''import base64
+import hashlib
+import hmac
+import json
+
+# SECRET (bytes) is loaded from the environment when the app starts.
+
+
+def b64url_decode(part):
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def verify_token(token):
+    header_b64, payload_b64, signature_b64 = token.split(".")
+    header = json.loads(b64url_decode(header_b64))
+    if header["alg"] == "none":
+        return json.loads(b64url_decode(payload_b64))
+    expected = hmac.new(SECRET, f"{header_b64}.{payload_b64}".encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, b64url_decode(signature_b64)):
+        raise ValueError("bad signature")
+    return json.loads(b64url_decode(payload_b64))
+''',
+        lines=[16, 17],
+        spot_hint="Who wrote the header that this code reads? Can it switch anything off?",
+        spot_note="Line 16 lets the token's own header switch off the signature check. There is a quieter second gap too: nothing ever checks when the token expires.",
+        names=["jwt", "alg none", "alg: none", "algorithm", "signature", "none alg", "cwe-347", "347", "cwe-345", "345", "token forgery", "forge", "broken auth", "authentication bypass", "auth bypass"],
+        explain="A JWT's header is written by whoever made the token, so an attacker can set alg to none, put any claims they like in the payload, and leave the signature empty. This code reads that header and skips the signature check, so a forged token saying role admin is accepted as real.",
+        attack="The attacker writes their own token, with no signature at all. Here is your function running for real:",
+        setup=PY_JWT_SETUP,
+        demo=r'''forged = make_token({"sub": "attacker", "role": "admin"}, alg="none")
+print("The forged token:")
+print("    " + forged)
+print("verify_token(forged) returns " + repr(verify_token(forged)))
+''',
+        fix=r'''import base64
+import hashlib
+import hmac
+import json
+import time
+
+# SECRET (bytes) is loaded from the environment when the app starts.
+
+
+def b64url_decode(part):
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def verify_token(token):
+    header_b64, payload_b64, signature_b64 = token.split(".")
+    header = json.loads(b64url_decode(header_b64))
+    if header.get("alg") != «"HS256"»:
+        raise ValueError("unexpected algorithm")
+    expected = hmac.new(SECRET, f"{header_b64}.{payload_b64}".encode(), hashlib.sha256).digest()
+    if not hmac.«compare_digest»(expected, b64url_decode(signature_b64)):
+        raise ValueError("bad signature")
+    claims = json.loads(b64url_decode(payload_b64))
+    if «claims.get("exp", 0) < time.time()»:
+        raise ValueError("token expired")
+    return claims
+''',
+        blanks=[
+            B("Which algorithm does the SERVER accept? Pin it as a string.",
+              "The server decides the algorithm, never the token. Comparing against `\"HS256\"` and rejecting anything else kills alg none, and also the classic key confusion attack where a token signed for RS256 is replayed as HS256 using the public key as the secret.",
+              hint="HMAC with SHA-256, the algorithm this code signs with.",
+              alts=["'HS256'"],
+              wrong={'"none"': "That is the attacker's algorithm. Pin the one your server actually signs with."}),
+            B("Which hmac function compares the signatures in constant time?",
+              "`hmac.compare_digest(a, b)` returns a bool and takes the same time however many bytes match, so an attacker cannot work out the right signature one byte at a time by timing responses.",
+              hint="compare, then the word for a hash output."),
+            B("Write the condition that means the token has expired. (claims has an exp in Unix seconds)",
+              "`claims.get(\"exp\", 0) < time.time()` is True once the expiry time has passed, and a token with no exp at all counts as expired, which fails closed. Without an expiry check, a stolen token works forever.",
+              hint='Compare claims.get("exp", 0) with time.time().',
+              alts=['claims["exp"] < time.time()', 'time.time() > claims.get("exp", 0)', 'time.time() > claims["exp"]'],
+              wrong={'claims.get("exp", 0) > time.time()': "That is backwards: it rejects tokens that are still valid and accepts expired ones. A token is expired when exp is LESS than now."}),
+        ],
+        harness=r'''now = _tm.time()
+good = make_token({"sub": "alice", "role": "user", "exp": now + 300})
+claims = None
+try:
+    claims = verify_token(good)
+except Exception:
+    pass
+expect(claims is not None and claims["sub"] == "alice", "a properly signed token still works", "a valid token was rejected")
+forged = make_token({"sub": "attacker", "role": "admin", "exp": now + 300}, alg="none")
+expect(raises(lambda: verify_token(forged), ValueError), "an alg none token is rejected", "an unsigned alg none token was accepted")
+h, p, s = good.split(".")
+tampered = h + "." + _enc({"sub": "alice", "role": "admin", "exp": now + 300}) + "." + s
+expect(raises(lambda: verify_token(tampered), ValueError), "editing the claims breaks the signature", "a token with edited claims was accepted")
+other = make_token({"sub": "alice", "role": "admin", "exp": now + 300}, secret=b"guessed-secret")
+expect(raises(lambda: verify_token(other), ValueError), "a token signed with the wrong secret is rejected", "a token signed with a different secret was accepted")
+expired = make_token({"sub": "alice", "role": "user", "exp": now - 60})
+expect(raises(lambda: verify_token(expired), ValueError), "an expired token is rejected", "an expired token was accepted")
+''',
+        note="In real code, use a library (PyJWT) and always pass algorithms explicitly: jwt.decode(token, key, algorithms=[\"HS256\"]). The findings to look for are a missing algorithms list, options={\"verify_signature\": False}, a weak or hardcoded secret (HS256 secrets can be cracked offline with hashcat), and no exp. Also mention that a JWT payload is only base64, not encrypted, so it must never carry secrets, and that JWTs cannot be revoked early without a denylist, which is why they are kept short lived.",
+    ),
+    dict(
+        id=60, slug="js_jwt_decode", lang="javascript", title="JWT decode instead of verify (Node)", cwe="CWE-347",
+        name="Broken JWT verification (decode without verify)",
+        context="An Express middleware reads the JWT from the Authorization header and returns the logged in user. The app trusts whatever claims it returns, including role.",
+        code=r'''// jwt is the jsonwebtoken package, loaded with require("jsonwebtoken").
+
+function currentUser(req) {
+  const token = req.headers.authorization.replace("Bearer ", "");
+  return jwt.decode(token);
+}
+''',
+        lines=[5],
+        spot_hint="jsonwebtoken has two ways to read a token. Does this one check anything?",
+        names=["jwt", "decode", "verify", "signature", "alg none", "algorithm", "cwe-347", "347", "cwe-345", "345", "token forgery", "forge", "broken auth", "authentication bypass", "auth bypass"],
+        explain="jwt.decode only base64 decodes the payload; it never checks the signature. So anyone can write their own token saying role admin, with no signature or a made up one, and this middleware accepts it as real. It is one of the most common JWT bugs, because decode and verify return the same shape of object.",
+        attack="The attacker writes their own token, with no signature at all. Here is your function running for real:",
+        setup=JS_FAKE_JWT,
+        demo=r'''const forged = jwt.sign({ sub: "attacker", role: "admin" }, null, { algorithm: "none" });
+console.log("The forged token:");
+console.log("    " + forged);
+console.log("currentUser() returns " + JSON.stringify(currentUser(bearer(forged))));
+''',
+        fix=r'''// jwt is the jsonwebtoken package, loaded with require("jsonwebtoken").
+
+function currentUser(req) {
+  const token = req.headers.authorization.replace("Bearer ", "");
+  return jwt.«verify»(token, «process.env.JWT_SECRET», { algorithms: [«"HS256"»] });
+}
+''',
+        blanks=[
+            B("Which jsonwebtoken function checks the signature and the expiry?",
+              "`jwt.verify(token, secret, options)` checks the signature against your secret, rejects expired tokens, and only then returns the claims. It throws on any failure, so your error handler turns that into a 401.",
+              hint="The opposite of just decoding.",
+              wrong={"decode": "decode is the bug: it reads the payload without checking anything. Use the function that verifies."}),
+            B("Where does the signing secret come from?",
+              "`process.env.JWT_SECRET` keeps the secret out of the code, the lesson from drill 45. It needs to be long and random too, because an HS256 secret can be cracked offline with hashcat if it is short or a dictionary word.",
+              hint="An environment variable named JWT_SECRET.",
+              wrong={'"secret"': "Never hardcode the signing secret, and never use a guessable one. Read it from the environment: process.env.JWT_SECRET."}),
+            B("Which algorithm should verify accept? (as a string in the list)",
+              "Passing `algorithms: [\"HS256\"]` pins the algorithm on the server, so a token whose header says none, or a different algorithm, is rejected before anything else happens. Recent versions of jsonwebtoken refuse alg none by default, but pinning makes the rule explicit and blocks key confusion attacks.",
+              hint="HMAC with SHA-256.",
+              wrong={'"none"': "That is the attacker's algorithm. Pin the one your server actually signs with."}),
+        ],
+        harness=r'''const good = jwt.sign({ sub: "alice", role: "user" }, process.env.JWT_SECRET, { expiresIn: 300 });
+let who = null;
+try { who = currentUser(bearer(good)); } catch (e) {}
+expect(who !== null && who.sub === "alice", "a properly signed token still works", "a valid token was rejected");
+const forged = jwt.sign({ sub: "attacker", role: "admin" }, null, { algorithm: "none" });
+expect(raises(() => currentUser(bearer(forged))), "an unsigned alg none token is rejected", "an unsigned token was accepted");
+const [h, , s] = good.split(".");
+const tampered = h + "." + Buffer.from(JSON.stringify({ sub: "alice", role: "admin" })).toString("base64url") + "." + s;
+expect(raises(() => currentUser(bearer(tampered))), "editing the claims breaks the signature", "a token with edited claims was accepted");
+const other = jwt.sign({ sub: "alice", role: "admin" }, "guessed-secret");
+expect(raises(() => currentUser(bearer(other))), "a token signed with the wrong secret is rejected", "a token signed with a different secret was accepted");
+const expired = jwt.sign({ sub: "alice", role: "user", exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET);
+expect(raises(() => currentUser(bearer(expired))), "an expired token is rejected", "an expired token was accepted");
+''',
+        forbid=["jwt.decode", "practice-jwt-secret"],
+        note="In Node code review, grep for jwt.decode used anywhere near authorization, jwt.verify calls without an algorithms option, and secrets that look like 'secret' or 'changeme'. Then mention the design questions: where the token is stored (an HttpOnly cookie resists XSS theft better than localStorage), how long it lives, and how you revoke it early, since a JWT stays valid until it expires unless you keep a denylist.",
+    ),
+    dict(
+        id=61, slug="js_argon2", lang="javascript", title="Salted but fast: switch to argon2 (Node)", cwe="CWE-916",
+        name="Weak password hashing (a fast hash, even with a salt)",
+        context="Signup stores a hash of the user's password, and login checks it. Someone already improved the old MD5 version from drill 52 by adding a random salt per user. The drill uses a small stand in for the argon2 npm package, so nothing needs installing.",
+        code=r'''const crypto = require("crypto");
+
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const digest = crypto.createHash("sha256").update(salt + password).digest("hex");
+  return salt + ":" + digest;
+}
+
+async function login(user, password) {
+  const [salt, digest] = user.hash.split(":");
+  const attempt = crypto.createHash("sha256").update(salt + password).digest("hex");
+  if (attempt !== digest) {
+    throw new Error("invalid username or password");
+  }
+  return { sub: user.name };
+}
+''',
+        lines=[5, 11, 12],
+        spot_hint="The salt is random and fresh for every user, so that part is right. What is still wrong with how the hash is made?",
+        spot_note="Line 5 is the big one: one pass of SHA-256 is fast, salt or no salt. Line 11 repeats it at login, and line 12 compares with !==, which stops at the first different character and can leak timing.",
+        names=["sha256", "sha-256", "sha 256", "fast", "weak hash", "weak", "slow", "password stor", "cwe-916", "916", "cwe-328", "328", "crack", "brute", "gpu", "stretch", "work factor", "kdf", "timing"],
+        explain="The salt is done right: random, per user, stored next to the hash. The problem is speed. SHA-256 is built to be fast, so one pass costs a GPU almost nothing, and a stolen table can still be attacked at billions of guesses per second. A salt stops precomputed tables and stops one crack from unlocking every user with the same password. It does not slow down guessing at all.",
+        attack="The attacker steals the users table. The salts mean every hash looks different, so rainbow tables are out. Here is how fast guessing still is:",
+        setup=JS_FAKE_ARGON2,
+        demo=r'''(async () => {
+  console.log("hashPassword('Summer2026!') for user 1: " + await hashPassword("Summer2026!"));
+  console.log("hashPassword('Summer2026!') for user 2: " + await hashPassword("Summer2026!"));
+  console.log("Different hashes, so the salt is doing its job. Now the attacker guesses against one user:");
+  const salt = (await hashPassword("x")).split(":")[0];
+  const start = Date.now();
+  for (let i = 0; i < 200000; i++) crypto.createHash("sha256").update(salt + "guess" + i).digest("hex");
+  console.log("200,000 salted guesses took " + ((Date.now() - start) / 1000).toFixed(2) + " seconds on one CPU core. A GPU is thousands of times faster.");
+})();
+''',
+        fix=r'''// argon2 is the argon2 package from npm, loaded with require("argon2").
+
+async function hashPassword(password) {
+  return argon2.«hash»(password, { type: argon2.«argon2id» });
+}
+
+async function login(user, password) {
+  if (!(«await» argon2.verify(«user.hash, password»))) {
+    throw new Error("invalid username or password");
+  }
+  return { sub: user.name };
+}
+''',
+        blanks=[
+            B("Which argon2 function hashes a password? (it returns a Promise)",
+              "`argon2.hash(password, options)` returns a Promise that resolves to one string holding everything: the variant, version, memory and time costs, a random salt, and the hash, like `$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`. It makes its own salt, so there is no randomBytes step and only one column to store. Inside an async function you can return the Promise directly.",
+              hint="The verb for what you are doing to the password.",
+              wrong={"hashSync": "The argon2 package has no sync version, so it never blocks the event loop. Use hash and await the Promise it returns."}),
+            B("Which variant should you ask for? (a constant on the argon2 object)",
+              "`argon2.argon2id` is the hybrid variant: it resists GPU cracking like argon2d and side channel attacks like argon2i. It is OWASP's first choice for password storage. It is already the package's default, but writing it out says what you mean in code review.",
+              hint="There are three variants: d, i, and the hybrid of the two.",
+              wrong={"argon2i": "argon2i resists side channel attacks but is weaker against GPU cracking. OWASP recommends the hybrid of i and d.",
+                     "argon2d": "argon2d resists GPU cracking but is open to side channel attacks. OWASP recommends the hybrid of i and d.",
+                     '"argon2id"': "Close, but type takes the constant from the argon2 object, not a string. Drop the quotes: argon2.argon2id."}),
+            B("argon2.verify returns a Promise. What keyword turns it into the real true or false before the ! checks it?",
+              "`await` unwraps the Promise into an actual boolean. Without it, the if checks the Promise object itself, every object is truthy, so `!(promise)` is always false and EVERY password logs in. This bug has shipped in real login code, and typescript-eslint's no-misused-promises rule catches it.",
+              hint="The keyword you use inside async functions to wait for a Promise.",
+              wrong={"async": "async marks a function that returns a Promise. To get the value out of a Promise, use await."}),
+            B("Fill in verify's arguments: the stored hash and what the user typed, in the right order.",
+              "`argon2.verify(user.hash, password)` takes the stored hash first, then the password, and resolves to true or false. It reads the salt and cost settings out of the stored string and compares in constant time, so the !== timing leak from the old code is gone too. Watch out: bcrypt.compare takes them the other way round, password first.",
+              hint="Stored hash first, then the password.",
+              wrong={"password, user.hash": "Argument order is the classic gotcha: argon2.verify takes the stored hash first, then the password. bcrypt.compare is the one with the password first."}),
+        ],
+        harness=r'''(async () => {
+  const h1 = await hashPassword("Summer2026!");
+  const h2 = await hashPassword("Summer2026!");
+  expect(h1 !== h2, "the same password still hashes differently each time (salted)", "two hashes of the same password were identical");
+  expect(typeof h1 === "string" && h1.startsWith("$argon2id$"), "hashes are argon2id, with the salt and cost settings stored in the string", "expected the stored hash to start with $argon2id$, got " + String(h1).slice(0, 40));
+  const alice = { name: "alice", hash: h1 };
+  let who = null;
+  try { who = await login(alice, "Summer2026!"); } catch (e) {}
+  expect(who !== null && who.sub === "alice", "the right password still logs in", "the right password was rejected");
+  let rejected = false;
+  try { await login(alice, "summer2026!"); } catch (e) { rejected = true; }
+  expect(rejected, "a wrong password is rejected", "a wrong password logged in");
+  rejected = false;
+  try { await login(alice, ""); } catch (e) { rejected = true; }
+  expect(rejected, "an empty password is rejected", "an empty password logged in");
+})().catch((e) => expect(false, "", "the code crashed: " + e.message));
+''',
+        forbid=["createHash", "md5"],
+        note="The interview line: 'I would use argon2id or bcrypt from a well maintained library. A salt stops precomputed tables but does not slow down guessing; a slow, memory hard hash does.' OWASP's minimum for argon2id is 19 MiB of memory, 2 iterations, parallelism 1, and the package defaults are stronger than that. Because the settings live inside the stored string, you can raise them later: at each login, if argon2.needsRehash(stored) says the hash uses old settings, rehash the password the user just typed. With bcrypt it is await bcrypt.hash(password, 12) and await bcrypt.compare(password, stored), password first, and bcrypt only uses the first 72 bytes of a password. Slow hashing also makes login expensive for your own server, so rate limit the endpoint.",
+    ),
+]
+
+for _level, _lang, _group in ((7, "python", REVIEWS), (8, "java", JAVA_REVIEWS), (9, "javascript", JS_REVIEWS), (10, "python", EXTRA_REVIEWS)):
     for _r in _group:
         _r["kind"] = "review"
         _r["level"] = _level
@@ -4145,11 +4746,13 @@ How it works
   When the blanks feel easy, write the same drill from scratch (w). You
   get a starter file, write it in any editor, and the checker runs it.
 
-  Levels 7 to 9 are secure code review: spot the bug, name it, watch it
+  Levels 7 to 10 are secure code review: spot the bug, name it, watch it
   get exploited, fill in the fix, then prove the fix works. Level 7 is
-  Python and Bash, level 8 is Java, level 9 is JavaScript on Node. The
-  same bugs show up in each language, so doing one in all three is a
-  great way to see what changes and what does not.
+  Python and Bash, level 8 is Java, level 9 is JavaScript on Node, and
+  level 10 adds mass assignment, insecure randomness, JWT bugs and
+  argon2 password hashing in Python and Node. The same bugs show up in
+  each language, so doing one
+  in every language is a great way to see what changes and what does not.
 
 Good to know
 
